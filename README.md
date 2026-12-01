@@ -1,5 +1,7 @@
 # X Media Downloader
 
+[English](README.en.md)
+
 X(Twitter) 트윗의 이미지(원본), GIF(`.gif` 변환), 동영상(최고 화질 `.mp4`)을 원클릭으로 지정한 하위 폴더에 저장하는 Chrome/Edge 확장프로그램입니다.
 
 ## 주요 기능
@@ -11,6 +13,8 @@ X(Twitter) 트윗의 이미지(원본), GIF(`.gif` 변환), 동영상(최고 화
 - **파일명/폴더 분류**: `@아이디`별 하위 폴더 자동 생성 및 파일명 형식 선택 지원
 
 ## 설치 및 사용
+
+Chrome 또는 Edge 116 이상이 필요합니다 (`manifest.json`의 `minimum_chrome_version`).
 
 1. `chrome://extensions` (Edge: `edge://extensions`) 접속 후 **개발자 모드** 활성화
 2. **압축해제된 확장 프로그램을 로드합니다** → 이 폴더 선택
