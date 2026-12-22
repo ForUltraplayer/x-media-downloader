@@ -11,6 +11,7 @@ A Chrome/Edge extension that saves the images (original quality), GIFs (converte
 - **Videos**: download the highest-bitrate `.mp4`
 - **Folder presets**: register subfolder presets in the popup, then pick a folder straight from the post's button by hovering or right-clicking (or via a click menu) without moving the cursor away
 - **File names and folders**: automatic per-`@username` subfolders and a choice of file name formats
+- **Result display**: the button shows how many files were actually saved; a partial failure (orange) or a complete failure (red) stays until the next click (hover over the button to see the reason)
 
 ## Installation and usage
 

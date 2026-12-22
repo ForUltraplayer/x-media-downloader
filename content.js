@@ -4,6 +4,7 @@
   const BTN_WRAP_CLASS = 'x-img-dl-btn-wrap';
   const BTN_CLASS = 'x-img-dl-btn';
   const EVENT_NAME = '__x_media_dl_data__';
+  const RESULT_POLL_MS = 700;
 
   // Loaded before this file via manifest content_scripts (same isolated world).
   const { DEFAULT_SETTINGS, normalizePresets, pickActivePresetId } = XMediaSettings;
@@ -320,7 +321,7 @@
         </svg>
       `;
     }
-    if (state === 'error') {
+    if (state === 'error' || state === 'partial') {
       return `
         <svg viewBox="0 0 24 24" aria-hidden="true" class="x-img-dl-icon">
           <path fill="currentColor" d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm1 15h-2v-2h2zm0-4h-2V7h2z"/>
@@ -334,7 +335,11 @@
     `;
   }
 
+  const resetTimers = new WeakMap();
+
+  // Cancels the reset of an earlier result, which would otherwise hide a newer state.
   function setButtonState(btn, state, countText = '') {
+    clearTimeout(resetTimers.get(btn));
     btn.dataset.state = state;
     const iconBox = btn.querySelector('.x-img-dl-icon-box');
     const label = btn.querySelector('.x-img-dl-count');
@@ -380,9 +385,9 @@
       if (!chrome?.runtime?.id || typeof chrome.runtime.sendMessage !== 'function') {
         setButtonState(btn, 'error', '↻');
         btn.title = '확장프로그램이 업데이트되었습니다. 이 X.com 페이지를 새로고침(F5) 해주세요.';
-        setTimeout(() => {
+        resetTimers.set(btn, setTimeout(() => {
           setButtonState(btn, 'idle', '');
-        }, 3000);
+        }, 3000));
         return;
       }
 
@@ -400,7 +405,7 @@
       if (allItems.length === 0) {
         setButtonState(btn, 'error', '0');
         btn.title = '미디어 주소를 찾을 수 없습니다 (페이지를 새로고침 후 다시 시도해보세요)';
-        setTimeout(() => setButtonState(btn, 'idle', ''), 2500);
+        resetTimers.set(btn, setTimeout(() => setButtonState(btn, 'idle', ''), 2500));
         return;
       }
 
@@ -410,7 +415,7 @@
       const chosenPreset = preset || getActivePreset();
       const folderPath = chosenPreset ? chosenPreset.folderPath : userSettings.folderPath;
 
-      const res = await chrome.runtime.sendMessage({
+      let res = await chrome.runtime.sendMessage({
         type: 'DOWNLOAD_MEDIA',
         items: allItems,
         folderPath,
@@ -418,29 +423,39 @@
         tweetId
       });
 
-      if (res && res.ok) {
-        setButtonState(btn, 'done', `${res.started}/${res.total}`);
-        btn.title = `[${chosenPreset?.name || '기본'}] 저장 완료 (${res.started}개)`;
-        setTimeout(() => {
+      // The background only started the downloads. Ask until every file is saved or has failed.
+      const jobId = res?.jobId;
+      while (res?.ok && !res.finished) {
+        await new Promise((resolve) => setTimeout(resolve, RESULT_POLL_MS));
+        // X removed the tweet while scrolling: nothing left to update, the background keeps counting.
+        if (!btn.isConnected) return;
+        res = await chrome.runtime.sendMessage({ type: 'GET_DOWNLOAD_RESULT', jobId });
+      }
+
+      // Failures stay visible until the next click so they are not missed.
+      const presetName = chosenPreset?.name || '기본';
+      if (res?.ok && res.failed === 0) {
+        setButtonState(btn, 'done', `${res.completed}/${res.total}`);
+        btn.title = `[${presetName}] 저장 완료 (${res.completed}개)`;
+        resetTimers.set(btn, setTimeout(() => {
           btn.dataset.mediaCount = String(allItems.length);
           setButtonState(btn, 'idle', allItems.length > 1 ? String(allItems.length) : '');
           btn.title = buildIdleTooltip(allItems.length);
-        }, 2200);
+        }, 2200));
+      } else if (res?.ok && res.completed > 0) {
+        setButtonState(btn, 'partial', `${res.completed}/${res.total}`);
+        btn.title = `[${presetName}] ${res.completed}개 저장, ${res.failed}개 실패: ${res.error || '알 수 없는 오류'}`;
       } else {
         setButtonState(btn, 'error', '!');
-        btn.title = res?.error || '다운로드 실패';
-        setTimeout(() => {
-          setButtonState(btn, 'idle', allItems.length > 1 ? String(allItems.length) : '');
-          btn.title = buildIdleTooltip(allItems.length);
-        }, 2500);
+        btn.title = `다운로드 실패: ${res?.error || '알 수 없는 오류'}`;
       }
     } catch (err) {
       console.warn('[X-MEDIA-DL] sendMessage failed:', err);
       setButtonState(btn, 'error', '↻');
       btn.title = '확장프로그램 연결이 끊겼습니다. 페이지를 새로고침(F5) 해주세요.';
-      setTimeout(() => {
+      resetTimers.set(btn, setTimeout(() => {
         setButtonState(btn, 'idle', '');
-      }, 3000);
+      }, 3000));
     }
   }
 
