@@ -41,6 +41,11 @@
   background-color: rgba(0, 186, 124, 0.1);
 }
 
+.x-img-dl-btn[data-state="partial"] {
+  color: rgb(217, 119, 6);
+  background-color: rgba(217, 119, 6, 0.1);
+}
+
 .x-img-dl-btn[data-state="error"] {
   color: rgb(244, 33, 46);
   background-color: rgba(244, 33, 46, 0.1);

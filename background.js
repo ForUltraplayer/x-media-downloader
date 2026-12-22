@@ -8,10 +8,25 @@ const MAX_ITEMS_PER_REQUEST = 100;
 const IMAGE_EXTS = new Set(['jpg', 'png', 'webp', 'gif']);
 const MEDIA_ID_PATTERN = /^[\w-]{1,64}$/;
 const TWEET_ID_PATTERN = /^\d{1,25}$/;
+const MAX_FINISHED_JOBS = 100;
+const DOWNLOAD_ERROR_TEXTS = [
+  [/^FILE_NO_SPACE$/, '디스크 공간 부족'],
+  [/^FILE_ACCESS_DENIED$/, '폴더 쓰기 권한 없음'],
+  [/^FILE_/, '파일 저장 오류'],
+  [/^NETWORK_/, '네트워크 오류'],
+  [/^SERVER_BAD_CONTENT$/, '서버에 파일 없음'],
+  [/^SERVER_/, '서버 오류'],
+  [/^USER_CANCELED$/, '다운로드 취소']
+];
 
 let offscreenQueue = Promise.resolve();
 let activeConversions = 0;
 let downloadCountQueue = Promise.resolve();
+let jobQueue = Promise.resolve();
+// Jobs whose downloads this worker instance is still starting. A stored job that says
+// "starting" but is missing here was cut off by a worker shutdown.
+const startingJobs = new Set();
+let jobsSynced = false;
 
 // Items come from content.js, whose cache any script on x.com can fill through the
 // page_hook CustomEvent. This is the single place they are checked before download/fetch.
@@ -155,6 +170,70 @@ function addDownloadCount(amount) {
   return downloadCountQueue;
 }
 
+function describeDownloadError(code) {
+  const text = DOWNLOAD_ERROR_TEXTS.find(([pattern]) => pattern.test(code))?.[1];
+  return text ? `${text} (${code})` : code;
+}
+
+function summarizeJob(job) {
+  const files = Object.values(job.files);
+  const completed = files.filter((file) => file.state === 'complete').length;
+  return {
+    finished: !job.starting && files.every((file) => file.state !== 'in_progress'),
+    total: job.total,
+    completed,
+    failed: job.total - completed,
+    error: files.find((file) => file.state === 'interrupted')?.error || job.error
+  };
+}
+
+async function readFileState(downloadId) {
+  const [item] = await chrome.downloads.search({ id: downloadId });
+  return item
+    ? { state: item.state, error: item.error && describeDownloadError(item.error) }
+    : { state: 'interrupted', error: '다운로드 기록 없음' };
+}
+
+// Jobs live in storage.session because the worker can stop long before a video finishes.
+// Serialized so concurrent download events do not overwrite each other's updates.
+function updateJobs(mutate) {
+  const run = jobQueue.then(async () => {
+    const { downloadJobs } = await chrome.storage.session.get({ downloadJobs: {} });
+    // The previous worker may have been stopped while handling a download event.
+    if (!jobsSynced) {
+      for (const { files } of Object.values(downloadJobs)) {
+        for (const id of Object.keys(files).filter((key) => files[key].state === 'in_progress')) {
+          files[id] = await readFileState(Number(id));
+        }
+      }
+      jobsSynced = true;
+    }
+    await mutate(downloadJobs);
+
+    let newlyCompleted = 0;
+    for (const [jobId, job] of Object.entries(downloadJobs)) {
+      if (job.starting && !startingJobs.has(jobId)) {
+        job.starting = false;
+        job.error = '확장프로그램이 중단되어 일부 파일의 저장을 확인하지 못했습니다';
+      }
+      // Counted once per job, not per file: storage.sync allows only 120 writes a minute.
+      const { finished, completed } = summarizeJob(job);
+      if (finished) {
+        newlyCompleted += Math.max(0, completed - job.counted);
+        job.counted = Math.max(completed, job.counted);
+      }
+    }
+
+    await chrome.storage.session.set({ downloadJobs });
+    if (newlyCompleted > 0) {
+      await addDownloadCount(newlyCompleted);
+    }
+    return downloadJobs;
+  });
+  jobQueue = run.catch(() => {});
+  return run;
+}
+
 async function fetchSyndicationMedia(tweetId) {
   const token = ((Number(tweetId) / 1e15) * Math.PI)
     .toString(36)
@@ -204,10 +283,7 @@ async function fetchSyndicationMedia(tweetId) {
   return items;
 }
 
-async function downloadItems(items, settings, folderPath, username, tweetId) {
-  let started = 0;
-  let failed = 0;
-  let lastError = '';
+async function downloadItems(jobId, items, settings, folderPath, username, tweetId) {
   let cursor = 0;
   const concurrency = 3;
 
@@ -238,11 +314,11 @@ async function downloadItems(items, settings, folderPath, username, tweetId) {
       saveAs: false
     });
 
-    if (typeof downloadId === 'number') {
-      started += 1;
-    } else {
-      failed += 1;
-    }
+    // Read the state instead of assuming "in_progress": a small file can finish before it is
+    // registered here, and that event was ignored.
+    await updateJobs(async (jobs) => {
+      jobs[jobId].files[downloadId] = await readFileState(downloadId);
+    });
   }
 
   async function worker() {
@@ -252,15 +328,15 @@ async function downloadItems(items, settings, folderPath, username, tweetId) {
         await processOne(items[idx], idx);
       } catch (err) {
         console.error('[X-MEDIA-DL] Download failed:', items[idx]?.url, err);
-        failed += 1;
-        lastError = err?.message || lastError;
+        await updateJobs((jobs) => {
+          jobs[jobId].error = err?.message || jobs[jobId].error;
+        });
       }
     }
   }
 
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => worker());
   await Promise.all(workers);
-  return { started, failed, lastError };
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -296,6 +372,19 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
 });
 
+chrome.downloads.onChanged.addListener((delta) => {
+  if (!delta.state) return;
+  updateJobs((jobs) => {
+    const job = Object.values(jobs).find((j) => j.files[delta.id]);
+    if (job) {
+      job.files[delta.id] = {
+        state: delta.state.current,
+        error: delta.error?.current && describeDownloadError(delta.error.current)
+      };
+    }
+  }).catch((err) => console.warn('[X-MEDIA-DL] Download result update failed:', err));
+});
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === 'DOWNLOAD_MEDIA') {
     (async () => {
@@ -316,28 +405,55 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const targetFolderPath = resolveActiveFolderPath(settings, message.folderPath);
         const username = typeof message.username === 'string' ? message.username.replace(/\W/g, '_') : '';
         const tweetId = TWEET_ID_PATTERN.test(message.tweetId) ? message.tweetId : '';
-        const { started, failed, lastError } = await downloadItems(
-          items,
-          settings,
-          targetFolderPath,
-          username,
-          tweetId
-        );
 
-        if (started > 0) {
-          await addDownloadCount(started);
+        const jobId = crypto.randomUUID();
+        startingJobs.add(jobId);
+        try {
+          await updateJobs((jobs) => {
+            // Sorted by time because chrome.storage does not keep the insertion order of keys.
+            Object.keys(jobs)
+              .filter((id) => summarizeJob(jobs[id]).finished)
+              .sort((a, b) => jobs[a].createdAt - jobs[b].createdAt)
+              .slice(0, -MAX_FINISHED_JOBS)
+              .forEach((id) => delete jobs[id]);
+            jobs[jobId] = {
+              createdAt: Date.now(),
+              total: rawItems.length,
+              starting: true,
+              counted: 0,
+              error: rejected > 0 ? '지원하지 않는 미디어 주소' : '',
+              files: {}
+            };
+          });
+          // The page polls GET_DOWNLOAD_RESULT with this ID; a started download is not a saved file yet.
+          sendResponse({ ok: true, jobId });
+          await downloadItems(jobId, items, settings, targetFolderPath, username, tweetId);
+        } finally {
+          await updateJobs((jobs) => {
+            // Cleared together: an update in between would take the job for one cut off by a shutdown.
+            startingJobs.delete(jobId);
+            if (jobs[jobId]) jobs[jobId].starting = false;
+          });
         }
-
-        sendResponse({
-          ok: started > 0,
-          total: rawItems.length,
-          started,
-          failed: failed + rejected,
-          error: started > 0 ? undefined : lastError || undefined
-        });
       } catch (err) {
         console.error('[X-MEDIA-DL] Error handling DOWNLOAD_MEDIA:', err);
         sendResponse({ ok: false, error: err?.message || '알 수 없는 오류' });
+      }
+    })();
+    return true;
+  }
+
+  if (message?.type === 'GET_DOWNLOAD_RESULT') {
+    (async () => {
+      try {
+        const job = (await updateJobs(() => {}))[message.jobId];
+        sendResponse(
+          job
+            ? { ok: true, ...summarizeJob(job) }
+            : { ok: false, error: '저장 결과를 확인할 수 없습니다. 브라우저 다운로드 목록을 확인해주세요.' }
+        );
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message });
       }
     })();
     return true;
