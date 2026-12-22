@@ -41,6 +41,7 @@ function createBrowser(outcomes = {}) {
   const downloads = new Map();
   let worker = null;
   let nextId = 1;
+  let countWriteFault = null;
 
   function emitState(id, state, error) {
     const item = downloads.get(id);
@@ -59,6 +60,17 @@ function createBrowser(outcomes = {}) {
       get: (keys) => (worker === instance ? area.get(keys) : new Promise(() => {})),
       set: (values) => (worker === instance ? area.set(values) : new Promise(() => {}))
     });
+    const syncArea = whileRunning(sync);
+    const writeSync = syncArea.set;
+    syncArea.set = async (values) => {
+      if (!countWriteFault || !('downloadCount' in values)) return writeSync(values);
+      const fault = countWriteFault;
+      countWriteFault = null;
+      if (fault === 'rejected') throw new Error('MAX_WRITE_OPERATIONS_PER_MINUTE');
+      if (fault === 'stopped after') await writeSync(values);
+      worker = null;
+      return new Promise(() => {});
+    };
     const event = (listeners) => ({ addListener: (listener) => listeners.push(listener) });
     const context = vm.createContext({
       URL,
@@ -67,7 +79,7 @@ function createBrowser(outcomes = {}) {
       console: { ...console, warn() {}, error() {} },
       importScripts: (file) => runFile(context, file),
       chrome: {
-        storage: { sync: whileRunning(sync), session: whileRunning(session) },
+        storage: { sync: syncArea, session: whileRunning(session) },
         runtime: { onInstalled: event([]), onMessage: event(instance.onMessage) },
         downloads: {
           onChanged: event(instance.onChanged),
@@ -100,6 +112,10 @@ function createBrowser(outcomes = {}) {
     emitState,
     stopWorker() {
       worker = null;
+    },
+    // The next write of the counter: 'stopped before' | 'stopped after' (worker shutdown) | 'rejected'.
+    failNextCountWrite(fault) {
+      countWriteFault = fault;
     },
     messageCount: 0,
     sendMessage(message) {

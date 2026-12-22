@@ -108,6 +108,50 @@ test('a download event lost because the worker stopped while handling it is reco
   assert.equal(browser.sync.data.downloadCount, 1);
 });
 
+for (const fault of ['stopped before', 'stopped after', 'rejected']) {
+  test(`files are counted exactly once when the counter write is ${fault}`, async () => {
+    const browser = createBrowser({ a: 'hold', b: 'hold' });
+    const start = (id) =>
+      browser.sendMessage({
+        type: 'DOWNLOAD_MEDIA',
+        items: [{ type: 'image', url: `https://pbs.twimg.com/media/${id}?format=jpg&name=orig`, mediaId: id }],
+        tweetId: '1'
+      });
+    const { jobId } = await start('a');
+    await start('b');
+    await settle();
+    browser.sync.data.downloadCount = 10;
+
+    browser.failNextCountWrite(fault);
+    browser.emitState(1, 'complete');
+    await settle();
+    // The next event also completes a file, so the lost and the new increment meet in one update.
+    browser.emitState(2, 'complete');
+    await settle();
+    assert.equal(browser.sync.data.downloadCount, 12);
+
+    const result = await browser.sendMessage({ type: 'GET_DOWNLOAD_RESULT', jobId });
+    assert.deepEqual([result.finished, result.completed], [true, 1]);
+    await settle();
+    assert.equal(browser.sync.data.downloadCount, 12);
+  });
+
+  test(`polling alone restores the count when the counter write is ${fault}`, async () => {
+    const browser = createBrowser({ a: 'hold' });
+    const { jobId } = await browser.sendMessage({
+      type: 'DOWNLOAD_MEDIA',
+      items: [{ type: 'image', url: 'https://pbs.twimg.com/media/a?format=jpg&name=orig', mediaId: 'a' }],
+      tweetId: '1'
+    });
+    await settle();
+    browser.failNextCountWrite(fault);
+    browser.emitState(1, 'complete');
+    await settle();
+    for (let i = 0; i < 3; i++) await browser.sendMessage({ type: 'GET_DOWNLOAD_RESULT', jobId });
+    assert.equal(browser.sync.data.downloadCount, 1);
+  });
+}
+
 test('files a stopped worker never started are reported as failed instead of loading forever', async () => {
   const browser = createBrowser({ b: 'never_starts' });
   const button = openTweet(browser, ['a', 'b']);

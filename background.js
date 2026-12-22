@@ -21,7 +21,6 @@ const DOWNLOAD_ERROR_TEXTS = [
 
 let offscreenQueue = Promise.resolve();
 let activeConversions = 0;
-let downloadCountQueue = Promise.resolve();
 let jobQueue = Promise.resolve();
 // Jobs whose downloads this worker instance is still starting. A stored job that says
 // "starting" but is missing here was cut off by a worker shutdown.
@@ -159,17 +158,6 @@ async function convertGifViaOffscreen(mp4Url) {
   }
 }
 
-// Serialized so concurrent download requests do not overwrite each other's increments.
-function addDownloadCount(amount) {
-  downloadCountQueue = downloadCountQueue
-    .then(async () => {
-      const { downloadCount } = await chrome.storage.sync.get({ downloadCount: 0 });
-      await chrome.storage.sync.set({ downloadCount: (Number(downloadCount) || 0) + amount });
-    })
-    .catch((err) => console.warn('[X-MEDIA-DL] downloadCount update failed:', err));
-  return downloadCountQueue;
-}
-
 function describeDownloadError(code) {
   const text = DOWNLOAD_ERROR_TEXTS.find(([pattern]) => pattern.test(code))?.[1];
   return text ? `${text} (${code})` : code;
@@ -198,7 +186,10 @@ async function readFileState(downloadId) {
 // Serialized so concurrent download events do not overwrite each other's updates.
 function updateJobs(mutate) {
   const run = jobQueue.then(async () => {
-    const { downloadJobs } = await chrome.storage.session.get({ downloadJobs: {} });
+    let { downloadJobs, pendingDownloadCount } = await chrome.storage.session.get({
+      downloadJobs: {},
+      pendingDownloadCount: 0
+    });
     // The previous worker may have been stopped while handling a download event.
     if (!jobsSynced) {
       for (const { files } of Object.values(downloadJobs)) {
@@ -224,9 +215,20 @@ function updateJobs(mutate) {
       }
     }
 
-    await chrome.storage.session.set({ downloadJobs });
     if (newlyCompleted > 0) {
-      await addDownloadCount(newlyCompleted);
+      const { downloadCount } = await chrome.storage.sync.get({ downloadCount: 0 });
+      pendingDownloadCount = Math.max(Number(downloadCount) || 0, pendingDownloadCount) + newlyCompleted;
+    }
+    // The new total is stored together with the jobs before it goes to storage.sync. If the worker
+    // stops in between, the next update writes the same total again: nothing is lost or counted twice.
+    await chrome.storage.session.set({ downloadJobs, pendingDownloadCount });
+    if (pendingDownloadCount > 0) {
+      try {
+        await chrome.storage.sync.set({ downloadCount: pendingDownloadCount });
+        await chrome.storage.session.set({ pendingDownloadCount: 0 });
+      } catch (err) {
+        console.warn('[X-MEDIA-DL] downloadCount update failed:', err);
+      }
     }
     return downloadJobs;
   });
