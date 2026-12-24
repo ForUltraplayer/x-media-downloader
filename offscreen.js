@@ -85,7 +85,7 @@
       const encoder = new window.GifEncoder(width, height);
 
       for (let i = 0; i < frameCount; i++) {
-        const targetTime = Math.min(duration - 0.001, i * stepSec);
+        const targetTime = Math.min(duration - 0.001, (i + 0.5) * stepSec);
         video.currentTime = Math.max(0, targetTime);
         await waitForEvent(video, 'seeked');
         ctx.drawImage(video, 0, 0, width, height);
